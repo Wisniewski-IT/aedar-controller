@@ -22,7 +22,8 @@ COPY collections-requirements.yml /tmp/collections-requirements.yml
 RUN ansible-galaxy collection install -r /tmp/collections-requirements.yml -p /opt/aedar/collections \
     && rm -f /tmp/collections-requirements.yml
 
-RUN useradd --system --user-group --create-home --home-dir /home/aedar --shell /bin/sh --password '*' aedar \
+RUN groupadd --system --gid 999 aedar \
+    && useradd --system --uid 999 --gid aedar --create-home --home-dir /home/aedar --shell /bin/sh --password '*' aedar \
     && install -d -o aedar -g aedar -m 0700 /var/lib/aedar /var/lib/aedar/locks /var/lib/aedar/logs
 
 COPY aedar_controller.py /usr/local/bin/aedar-controller

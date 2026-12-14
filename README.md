@@ -141,7 +141,9 @@ and mutable refs are rejected. The container entrypoint validates the revision
 and runs the controller's configuration check before starting sshd; it exits
 if anything is missing or malformed. `/var/lib/aedar` holds locks plus
 redacted invocation logs; mount a dedicated writable volume there if they must
-survive container replacement.
+survive container replacement. The image pins the unprivileged `aedar` user to
+uid/gid `999`; the container entrypoint keeps the top-level state directories
+owned by that identity and at mode `0700`.
 
 ## Host key pinning
 
