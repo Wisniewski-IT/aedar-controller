@@ -1,0 +1,293 @@
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "controller"))
+
+import aedar_controller
+
+
+VALID_IMAGE = (
+    "ghcr.io/manfredwisniewski/einring:sha-test@"
+    "sha256:" + "b" * 64
+)
+VALID_LIST_HOSTS = """playbook: einring.yml
+
+  play #1 (einring.w1t.org,dev.einring.de,wuttkeapp.wuttke-klimatechnik.de,aufmass.wuttke-klimatechnik.de): EinRing payload sites	TAGS: []
+    pattern: ['einring.w1t.org', 'dev.einring.de', 'wuttkeapp.wuttke-klimatechnik.de', 'aufmass.wuttke-klimatechnik.de']
+    hosts (1):
+      dev.einring.de
+"""
+VALID_POLICY = """
+repository_url: "git@github.com:Wisniewski-IT/aedar.git"
+targets:
+  dev.einring.de:
+    playbook: "einring.yml"
+    inventory: "inventory.yml"
+    image_repository: "ghcr.io/manfredwisniewski/einring"
+    image_vars:
+      repository: "einring_canary_image_repository"
+      tag: "einring_canary_image_tag"
+      digest: "einring_canary_image_digest"
+    result_file_var: "einring_canary_result_file"
+    extra_vars:
+      einring_canary_update: true
+      einring_canary_expected_instance_id: "eindev"
+      wit_generate_secrets: false
+"""
+
+
+class ControllerEntrypointTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        root = Path(self.tempdir.name)
+        self.state = root / "state"
+        self.repo_key = root / "repo_key"
+        self.target_key = root / "target_key"
+        self.vault_pass = root / "vault_pass"
+        self.known_hosts = root / "known_hosts"
+        self.policy = root / "policy.yml"
+        for path in (self.repo_key, self.target_key, self.vault_pass):
+            path.write_text("dummy\n")
+        self.known_hosts.write_text("github.com ssh-ed25519 AAAA\n")
+        self.policy.write_text(VALID_POLICY)
+        self.env = {
+            "AEDAR_REPOSITORY_REF": "a" * 40,
+            "AEDAR_REPO_KEY": str(self.repo_key),
+            "AEDAR_TARGET_KEY": str(self.target_key),
+            "AEDAR_VAULT_PASS": str(self.vault_pass),
+            "AEDAR_STATE_DIR": str(self.state),
+            "AEDAR_KNOWN_HOSTS": str(self.known_hosts),
+            "AEDAR_POLICY": str(self.policy),
+        }
+        self.argv = ["--target", "dev.einring.de", "--image", VALID_IMAGE]
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def patch_git_rev_parse(self):
+        def fake_subprocess_run(argv, **kwargs):
+            if argv[:2] == ["git", "-C"] and argv[3:] == ["rev-parse", "HEAD"]:
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout=(self.env["AEDAR_REPOSITORY_REF"] + "\n").encode(),
+                    stderr=b"",
+                )
+            raise AssertionError(f"unexpected direct subprocess: {argv}")
+
+        return mock.patch.object(
+            aedar_controller.subprocess,
+            "run",
+            side_effect=fake_subprocess_run,
+        )
+
+    def test_wrong_target_is_rejected(self) -> None:
+        result = aedar_controller.execute(
+            ["--target", "einring.de", "--image", VALID_IMAGE],
+            self.env,
+        )
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "target_not_allowed")
+
+    def test_mutable_or_unapproved_image_is_rejected(self) -> None:
+        for image in (
+            "ghcr.io/manfredwisniewski/einring:latest",
+            "ghcr.io/manfredwisniewski/other:sha-test@sha256:" + "b" * 64,
+            "ghcr.io/manfredwisniewski/einring:sha-test@sha256:" + "b" * 63,
+        ):
+            with self.subTest(image=image):
+                result = aedar_controller.execute(
+                    ["--target", "dev.einring.de", "--image", image],
+                    self.env,
+                )
+                self.assertEqual(result["status"], "rejected")
+                self.assertEqual(result["reason"], "image_not_allowed")
+
+    def test_mutable_revision_is_rejected(self) -> None:
+        env = dict(self.env)
+        env["AEDAR_REPOSITORY_REF"] = "main"
+        result = aedar_controller.execute(self.argv, env)
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "revision_not_configured")
+
+    def test_missing_policy_is_rejected(self) -> None:
+        self.policy.unlink()
+        result = aedar_controller.execute(self.argv, self.env)
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "policy_missing")
+
+    def test_invalid_policy_is_rejected(self) -> None:
+        for broken in (
+            "not: [valid",
+            "repository_url: 1\ntargets: {}\n",
+            VALID_POLICY.replace("einring.yml", "../einring.yml"),
+            VALID_POLICY.replace(
+                "image_repository: \"ghcr.io/manfredwisniewski/einring\"",
+                "image_repository: \"UPPER CASE\"",
+            ),
+            VALID_POLICY.replace(
+                "einring_canary_update: true",
+                "einring_canary_image_tag: true",
+            ),
+        ):
+            with self.subTest(policy=broken[:60]):
+                self.policy.write_text(broken)
+                result = aedar_controller.execute(self.argv, self.env)
+                self.assertEqual(result["status"], "rejected")
+                self.assertEqual(result["reason"], "policy_invalid")
+
+    def test_missing_known_hosts_is_rejected(self) -> None:
+        self.known_hosts.unlink()
+        result = aedar_controller.execute(self.argv, self.env)
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "host_key_pins_missing")
+
+    def test_check_config_accepts_valid_setup(self) -> None:
+        self.assertEqual(aedar_controller.check_config(self.env), 0)
+
+    def test_check_config_rejects_invalid_setup(self) -> None:
+        self.policy.unlink()
+        self.assertEqual(aedar_controller.check_config(self.env), 1)
+
+    def test_unexpected_host_selection_is_rejected(self) -> None:
+        def fake_run(argv, *, cwd, env, log_path):
+            if "--list-hosts" in argv:
+                with open(log_path, "ab") as log:
+                    log.write(VALID_LIST_HOSTS.replace("hosts (1):", "hosts (2):").encode())
+                    log.write(b"      einring.w1t.org\n")
+            return types.SimpleNamespace(returncode=0)
+
+        with (
+            mock.patch.object(aedar_controller, "run_logged", side_effect=fake_run),
+            self.patch_git_rev_parse(),
+        ):
+            result = aedar_controller.execute(self.argv, self.env)
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "unexpected_host_selection")
+
+    def test_lock_contention_is_rejected(self) -> None:
+        lock_dir = self.state / "locks"
+        lock_dir.mkdir(parents=True)
+        fd = os.open(lock_dir / "dev.einring.de.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            result = aedar_controller.execute(self.argv, self.env)
+        finally:
+            os.close(fd)
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "lock_contended")
+
+    def run_stubbed(self, result_status: str, result_stage: str, ansible_rc: int):
+        captured = {}
+
+        def fake_run(argv, *, cwd, env, log_path):
+            if "--list-hosts" in argv:
+                with open(log_path, "ab") as log:
+                    log.write(VALID_LIST_HOSTS.encode())
+                return types.SimpleNamespace(returncode=0)
+            if "--extra-vars" in argv:
+                extra_vars = json.loads(argv[argv.index("--extra-vars") + 1])
+                captured["extra_vars"] = extra_vars
+                Path(extra_vars["einring_canary_result_file"]).write_text(
+                    json.dumps({"status": result_status, "stage": result_stage})
+                )
+                return types.SimpleNamespace(returncode=ansible_rc)
+            return types.SimpleNamespace(returncode=0)
+
+        with (
+            mock.patch.object(aedar_controller, "run_logged", side_effect=fake_run),
+            self.patch_git_rev_parse(),
+        ):
+            result = aedar_controller.execute(self.argv, self.env)
+        return result, captured
+
+    def test_unavailable_backup_is_reported_as_rejected(self) -> None:
+        result, _ = self.run_stubbed("rejected", "backup", 2)
+        self.assertEqual(result, {"status": "rejected", "target": "dev.einring.de", "stage": "backup"})
+
+    def test_extra_vars_merge_policy_and_image_parts(self) -> None:
+        result, captured = self.run_stubbed("updated", "deployment", 0)
+        self.assertEqual(result["status"], "updated")
+        extra_vars = captured["extra_vars"]
+        self.assertIs(extra_vars["einring_canary_update"], True)
+        self.assertEqual(extra_vars["einring_canary_expected_instance_id"], "eindev")
+        self.assertIs(extra_vars["wit_generate_secrets"], False)
+        self.assertEqual(
+            extra_vars["einring_canary_image_repository"],
+            "ghcr.io/manfredwisniewski/einring",
+        )
+        self.assertEqual(extra_vars["einring_canary_image_tag"], "sha-test")
+        self.assertEqual(extra_vars["einring_canary_image_digest"], "sha256:" + "b" * 64)
+
+    def test_failed_readiness_with_recovery_is_reported(self) -> None:
+        result, _ = self.run_stubbed("update_failed_recovered", "recovered", 0)
+        self.assertEqual(result["status"], "update_failed_recovered")
+        self.assertEqual(result["target"], "dev.einring.de")
+
+    def test_failed_recovery_is_reported(self) -> None:
+        result, _ = self.run_stubbed("update_failed_recovery_failed", "recovery", 0)
+        self.assertEqual(result["status"], "update_failed_recovery_failed")
+        self.assertEqual(result["target"], "dev.einring.de")
+
+    def test_success_is_reported(self) -> None:
+        result, _ = self.run_stubbed("updated", "deployment", 0)
+        self.assertEqual(
+            result,
+            {"status": "updated", "target": "dev.einring.de", "stage": "deployment"},
+        )
+
+    def test_interrupted_run_is_reported_as_inconclusive_failure(self) -> None:
+        def fake_run(argv, *, cwd, env, log_path):
+            if "--list-hosts" in argv:
+                with open(log_path, "ab") as log:
+                    log.write(VALID_LIST_HOSTS.encode())
+                return types.SimpleNamespace(returncode=0)
+            if "--extra-vars" in argv:
+                return types.SimpleNamespace(returncode=2)
+            return types.SimpleNamespace(returncode=0)
+
+        with (
+            mock.patch.object(aedar_controller, "run_logged", side_effect=fake_run),
+            self.patch_git_rev_parse(),
+        ):
+            result = aedar_controller.execute(self.argv, self.env)
+        self.assertEqual(result["status"], "update_failed_recovery_failed")
+        self.assertEqual(result["reason"], "result_missing")
+        self.assertEqual(result["stage"], "inconclusive")
+
+    def test_policy_driven_repository_url_is_used_for_clone(self) -> None:
+        commands = []
+
+        def fake_run(argv, *, cwd, env, log_path):
+            commands.append(list(argv))
+            if "--list-hosts" in argv:
+                with open(log_path, "ab") as log:
+                    log.write(VALID_LIST_HOSTS.encode())
+            if "--extra-vars" in argv:
+                extra_vars = json.loads(argv[argv.index("--extra-vars") + 1])
+                Path(extra_vars["einring_canary_result_file"]).write_text(
+                    json.dumps({"status": "updated", "stage": "deployment"})
+                )
+            return types.SimpleNamespace(returncode=0)
+
+        with (
+            mock.patch.object(aedar_controller, "run_logged", side_effect=fake_run),
+            self.patch_git_rev_parse(),
+        ):
+            aedar_controller.execute(self.argv, self.env)
+        remote_add = [c for c in commands if "remote" in c and "add" in c]
+        self.assertEqual(len(remote_add), 1)
+        self.assertIn("git@github.com:Wisniewski-IT/aedar.git", remote_add[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
