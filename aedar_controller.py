@@ -60,6 +60,8 @@ TARGET_KEYS = {
     "image_vars",
     "result_file_var",
     "extra_vars",
+    "repository_url",
+    "repository_ref",
 }
 
 
@@ -78,6 +80,8 @@ class TargetPolicy:
     image_vars: Mapping[str, str]
     result_file_var: str
     extra_vars: Mapping[str, object]
+    repository_url: str | None
+    repository_ref: str | None
 
 
 @dataclass(frozen=True)
@@ -156,6 +160,16 @@ def parse_target_policy(name: str, data: object) -> TargetPolicy:
     for key in extra_vars:
         if not VAR_NAME_RE.fullmatch(str(key)) or str(key) in dynamic_names:
             raise UsageError("policy_invalid")
+    repository_url = data.get("repository_url")
+    if repository_url is not None:
+        repository_url = require_pattern(repository_url, REPOSITORY_URL_RE, "repository_url")
+    repository_ref = data.get("repository_ref")
+    if repository_ref is not None:
+        repository_ref = require_pattern(repository_ref, COMMIT_RE, "repository_ref")
+    if (repository_url is None) != (repository_ref is None):
+        # overrides travel as a pair: a url without a pinned ref (or a ref
+        # without its url) is ambiguous about which revision is approved
+        raise UsageError("policy_invalid")
     return TargetPolicy(
         name=name,
         playbook=playbook,
@@ -164,6 +178,8 @@ def parse_target_policy(name: str, data: object) -> TargetPolicy:
         image_vars=image_vars,
         result_file_var=result_file_var,
         extra_vars=dict(extra_vars),
+        repository_url=repository_url,
+        repository_ref=repository_ref,
     )
 
 
@@ -314,6 +330,7 @@ def require_inputs(config: Config) -> None:
 def clone_repository(
     config: Config,
     policy: Policy,
+    target: TargetPolicy,
     workdir: Path,
     env: Mapping[str, str],
     log_path: Path,
@@ -341,10 +358,12 @@ def clone_repository(
         f" -o UserKnownHostsFile={shlex.quote(str(config.known_hosts))}"
         " -o StrictHostKeyChecking=yes"
     )
+    clone_url = target.repository_url or policy.repository_url
+    clone_ref = target.repository_ref or config.repository_ref
     commands = [
         ["git", "init", "--quiet", str(repo_dir)],
-        ["git", "-C", str(repo_dir), "remote", "add", "origin", policy.repository_url],
-        ["git", "-C", str(repo_dir), "fetch", "--quiet", "--depth", "1", "origin", config.repository_ref],
+        ["git", "-C", str(repo_dir), "remote", "add", "origin", clone_url],
+        ["git", "-C", str(repo_dir), "fetch", "--quiet", "--depth", "1", "origin", clone_ref],
         ["git", "-C", str(repo_dir), "checkout", "--quiet", "--detach", "FETCH_HEAD"],
     ]
     for command in commands:
@@ -369,7 +388,7 @@ def clone_repository(
         log.write(f"[exit {verified.returncode}]\n".encode())
     if (
         verified.returncode != 0
-        or verified.stdout.decode("ascii", errors="replace").strip() != config.repository_ref
+        or verified.stdout.decode("ascii", errors="replace").strip() != clone_ref
     ):
         raise UsageError("repository_load_failed")
     # shared-rules mandatory: materialise submodules recursively — an empty
@@ -511,6 +530,7 @@ def execute(argv: Sequence[str], env: Mapping[str, str]) -> dict[str, str]:
                     policy_path=config.policy_path,
                 ),
                 policy,
+                invocation.target,
                 temp_dir,
                 run_env,
                 log_path,

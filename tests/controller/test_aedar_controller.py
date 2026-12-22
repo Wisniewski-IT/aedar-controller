@@ -216,6 +216,70 @@ class ControllerEntrypointTest(unittest.TestCase):
         self.assertIn(" -F ", ssh_command)
         self.assertNotIn(" -i ", ssh_command)
 
+    def test_target_repository_override_accepted(self) -> None:
+        override_lines = (
+            "playbook: \"einring.yml\"\n"
+            "    repository_url: \"ssh://git@git.w1t.org:2222/wit/aedar-wit.git\"\n"
+            "    repository_ref: \"" + "c" * 40 + "\""
+        )
+        self.policy.write_text(VALID_POLICY.replace(
+            "playbook: \"einring.yml\"", override_lines,
+        ))
+        commands = []
+
+        def fake_run(argv, *, cwd, env, log_path):
+            commands.append(argv)
+            if "--list-hosts" in argv:
+                with open(log_path, "ab") as log:
+                    log.write(VALID_LIST_HOSTS.encode())
+            if "--extra-vars" in argv:
+                extra_vars = json.loads(argv[argv.index("--extra-vars") + 1])
+                Path(extra_vars["einring_canary_result_file"]).write_text(
+                    json.dumps({"status": "noop"})
+                )
+            return types.SimpleNamespace(returncode=0)
+
+        def fake_subprocess_run(argv, **kwargs):
+            if argv[:2] == ["git", "-C"] and argv[3:] == ["rev-parse", "HEAD"]:
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout=(("c" * 40) + "\n").encode(),
+                    stderr=b"",
+                )
+            raise AssertionError(f"unexpected direct subprocess: {argv}")
+
+        with (
+            mock.patch.object(aedar_controller, "run_logged", side_effect=fake_run),
+            mock.patch.object(aedar_controller.subprocess, "run", side_effect=fake_subprocess_run),
+        ):
+            result = aedar_controller.execute(self.argv, self.env)
+
+        remote_add = [c for c in commands if "remote" in c]
+        fetch = [c for c in commands if "fetch" in c]
+        self.assertTrue(any("aedar-wit.git" in part for c in remote_add for part in c))
+        self.assertTrue(any(("c" * 40) in c for c in fetch))
+        self.assertNotEqual(result.get("reason"), "repository_load_failed")
+
+    def test_unpaired_repository_override_is_rejected(self) -> None:
+        self.policy.write_text(VALID_POLICY.replace(
+            "playbook: \"einring.yml\"",
+            "playbook: \"einring.yml\"\n    repository_url: \"ssh://git@git.w1t.org:2222/wit/aedar-wit.git\"",
+        ))
+        result = aedar_controller.execute(self.argv, self.env)
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "policy_invalid")
+
+    def test_mutable_override_ref_is_rejected(self) -> None:
+        self.policy.write_text(VALID_POLICY.replace(
+            "playbook: \"einring.yml\"",
+            "playbook: \"einring.yml\"\n"
+            "    repository_url: \"ssh://git@git.w1t.org:2222/wit/aedar-wit.git\"\n"
+            "    repository_ref: \"main\"",
+        ))
+        result = aedar_controller.execute(self.argv, self.env)
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "policy_invalid")
+
     def test_lock_contention_is_rejected(self) -> None:
         lock_dir = self.state / "locks"
         lock_dir.mkdir(parents=True)
