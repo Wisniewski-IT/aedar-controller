@@ -16,7 +16,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /etc/ssh/ssh_host_* \
     && ln -sf /usr/local/bin/python3 /usr/bin/python3 \
-    && python3 -m pip install --no-cache-dir "ansible-core==${ANSIBLE_CORE_VERSION}"
+    && python3 -m pip install --no-cache-dir "ansible-core==${ANSIBLE_CORE_VERSION}" dnspython
 
 COPY collections-requirements.yml /tmp/collections-requirements.yml
 RUN ansible-galaxy collection install -r /tmp/collections-requirements.yml -p /opt/aedar/collections \
