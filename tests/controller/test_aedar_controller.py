@@ -53,10 +53,11 @@ class ControllerEntrypointTest(unittest.TestCase):
         self.state = root / "state"
         self.repo_key = root / "repo_key"
         self.target_key = root / "target_key"
+        self.github_key = root / "github_key"
         self.vault_pass = root / "vault_pass"
         self.known_hosts = root / "known_hosts"
         self.policy = root / "policy.yml"
-        for path in (self.repo_key, self.target_key, self.vault_pass):
+        for path in (self.repo_key, self.target_key, self.github_key, self.vault_pass):
             path.write_text("dummy\n")
         self.known_hosts.write_text("github.com ssh-ed25519 AAAA\n")
         self.policy.write_text(VALID_POLICY)
@@ -64,6 +65,7 @@ class ControllerEntrypointTest(unittest.TestCase):
             "AEDAR_REPOSITORY_REF": "a" * 40,
             "AEDAR_REPO_KEY": str(self.repo_key),
             "AEDAR_TARGET_KEY": str(self.target_key),
+            "AEDAR_GITHUB_KEY": str(self.github_key),
             "AEDAR_VAULT_PASS": str(self.vault_pass),
             "AEDAR_STATE_DIR": str(self.state),
             "AEDAR_KNOWN_HOSTS": str(self.known_hosts),
@@ -173,6 +175,46 @@ class ControllerEntrypointTest(unittest.TestCase):
             result = aedar_controller.execute(self.argv, self.env)
         self.assertEqual(result["status"], "rejected")
         self.assertEqual(result["reason"], "unexpected_host_selection")
+
+    def test_missing_github_key_is_rejected(self) -> None:
+        self.github_key.unlink()
+        result = aedar_controller.execute(self.argv, self.env)
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "missing_runtime_secret")
+
+    def test_clone_materialises_submodules_with_per_host_keys(self) -> None:
+        commands = []
+        git_envs = []
+
+        def fake_run(argv, *, cwd, env, log_path):
+            commands.append(argv)
+            git_envs.append(env)
+            if "--list-hosts" in argv:
+                with open(log_path, "ab") as log:
+                    log.write(VALID_LIST_HOSTS.encode())
+            if "--extra-vars" in argv:
+                extra_vars = json.loads(argv[argv.index("--extra-vars") + 1])
+                Path(extra_vars["einring_canary_result_file"]).write_text(
+                    json.dumps({"status": "noop"})
+                )
+            return types.SimpleNamespace(returncode=0)
+
+        with (
+            mock.patch.object(aedar_controller, "run_logged", side_effect=fake_run),
+            self.patch_git_rev_parse(),
+        ):
+            aedar_controller.execute(self.argv, self.env)
+
+        submodule_calls = [c for c in commands if "submodule" in c]
+        self.assertEqual(len(submodule_calls), 1)
+        self.assertIn("--recursive", submodule_calls[0])
+        self.assertIn("--init", submodule_calls[0])
+        ssh_command = git_envs[0]["GIT_SSH_COMMAND"]
+        self.assertIn("UserKnownHostsFile=", ssh_command)
+        self.assertIn("StrictHostKeyChecking=yes", ssh_command)
+        # per-host ssh config path is referenced, not a single -i key
+        self.assertIn(" -F ", ssh_command)
+        self.assertNotIn(" -i ", ssh_command)
 
     def test_lock_contention_is_rejected(self) -> None:
         lock_dir = self.state / "locks"

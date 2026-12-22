@@ -91,6 +91,7 @@ class Config:
     repository_ref: str
     repo_key: Path
     target_key: Path
+    github_key: Path
     vault_pass: Path
     state_dir: Path
     known_hosts: Path
@@ -110,6 +111,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         repository_ref=env.get("AEDAR_REPOSITORY_REF", ""),
         repo_key=Path(env.get("AEDAR_REPO_KEY", "/run/secrets/aedar_repo_key")),
         target_key=Path(env.get("AEDAR_TARGET_KEY", "/run/secrets/aedar_target_key")),
+        github_key=Path(env.get("AEDAR_GITHUB_KEY", "/run/secrets/aedar_github_key")),
         vault_pass=Path(env.get("AEDAR_VAULT_PASS", "/run/secrets/aedar_vault_pass")),
         state_dir=Path(env.get("AEDAR_STATE_DIR", "/var/lib/aedar")),
         known_hosts=Path(env.get("AEDAR_KNOWN_HOSTS", "/etc/aedar/known_hosts")),
@@ -300,7 +302,7 @@ def copy_private_key(source: Path, destination: Path) -> None:
 def require_inputs(config: Config) -> None:
     if not COMMIT_RE.fullmatch(config.repository_ref):
         raise UsageError("revision_not_configured")
-    for path in (config.repo_key, config.target_key, config.vault_pass):
+    for path in (config.repo_key, config.target_key, config.github_key, config.vault_pass):
         if not path.is_file():
             raise UsageError("missing_runtime_secret")
         if not os.access(path, os.R_OK):
@@ -318,11 +320,24 @@ def clone_repository(
 ) -> Path:
     repo_dir = workdir / "repo"
     repo_dir.mkdir()
+    # per-host key selection: submodule remotes span several hosts
+    # (git.w1t.org policy repo, github.com role submodules) — one key per
+    # host, the repo key as the default for anything else
+    ssh_config = workdir / "ssh_config"
+    ssh_config.write_text(
+        "Host github.com\n"
+        f"  IdentityFile {config.github_key}\n"
+        "  IdentitiesOnly yes\n"
+        "Host *\n"
+        f"  IdentityFile {config.repo_key}\n"
+        "  IdentitiesOnly yes\n",
+        encoding="utf-8",
+    )
+    os.chmod(ssh_config, 0o600)
     git_env = dict(env)
     git_env["GIT_TERMINAL_PROMPT"] = "0"
     git_env["GIT_SSH_COMMAND"] = (
-        f"ssh -i {shlex.quote(str(config.repo_key))}"
-        " -o IdentitiesOnly=yes"
+        f"ssh -F {shlex.quote(str(ssh_config))}"
         f" -o UserKnownHostsFile={shlex.quote(str(config.known_hosts))}"
         " -o StrictHostKeyChecking=yes"
     )
@@ -356,6 +371,14 @@ def clone_repository(
         verified.returncode != 0
         or verified.stdout.decode("ascii", errors="replace").strip() != config.repository_ref
     ):
+        raise UsageError("repository_load_failed")
+    # shared-rules mandatory: materialise submodules recursively — an empty
+    # submodule is an uninitialised gitlink, never empty content
+    submodule_command = [
+        "git", "-C", str(repo_dir),
+        "submodule", "update", "--init", "--recursive",
+    ]
+    if run_logged(submodule_command, cwd=None, env=git_env, log_path=log_path).returncode != 0:
         raise UsageError("repository_load_failed")
     return repo_dir
 
@@ -466,8 +489,10 @@ def execute(argv: Sequence[str], env: Mapping[str, str]) -> dict[str, str]:
             secrets_dir.mkdir(mode=0o700)
             repo_key = secrets_dir / "repo_key"
             target_key = secrets_dir / "target_key"
+            github_key = secrets_dir / "github_key"
             copy_private_key(config.repo_key, repo_key)
             copy_private_key(config.target_key, target_key)
+            copy_private_key(config.github_key, github_key)
 
             run_env = dict(env)
             run_env["ANSIBLE_COLLECTIONS_PATH"] = "/opt/aedar/collections"
@@ -479,6 +504,7 @@ def execute(argv: Sequence[str], env: Mapping[str, str]) -> dict[str, str]:
                     repository_ref=config.repository_ref,
                     repo_key=repo_key,
                     target_key=target_key,
+                    github_key=github_key,
                     vault_pass=config.vault_pass,
                     state_dir=config.state_dir,
                     known_hosts=config.known_hosts,
