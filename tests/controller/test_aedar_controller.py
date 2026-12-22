@@ -330,6 +330,103 @@ class ControllerEntrypointTest(unittest.TestCase):
         self.assertEqual(len(remote_add), 1)
         self.assertIn("git@github.com:Wisniewski-IT/aedar.git", remote_add[0])
 
+    def override_policy(self, ref: str) -> str:
+        marker = '    image_repository: "ghcr.io/manfredwisniewski/einring"'
+        addition = (
+            marker
+            + '\n    repository_url: "ssh://git@git.w1t.org:2222/wit/aedar-wit.git"'
+            + '\n    repository_ref: "' + ref + '"'
+        )
+        return VALID_POLICY.replace(marker, addition)
+
+    def test_target_repository_override_is_used_for_clone(self) -> None:
+        override_ref = "b" * 40
+        self.policy.write_text(self.override_policy(override_ref))
+        commands = []
+
+        def fake_run(argv, *, cwd, env, log_path):
+            commands.append(list(argv))
+            if "--list-hosts" in argv:
+                with open(log_path, "ab") as log:
+                    log.write(VALID_LIST_HOSTS.encode())
+            if "--extra-vars" in argv:
+                extra_vars = json.loads(argv[argv.index("--extra-vars") + 1])
+                Path(extra_vars["einring_canary_result_file"]).write_text(
+                    json.dumps({"status": "updated", "stage": "deployment"})
+                )
+            return types.SimpleNamespace(returncode=0)
+
+        def fake_subprocess_run(argv, **kwargs):
+            if argv[:2] == ["git", "-C"] and argv[3:] == ["rev-parse", "HEAD"]:
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout=(override_ref + "\n").encode(),
+                    stderr=b"",
+                )
+            raise AssertionError(f"unexpected direct subprocess: {argv}")
+
+        with (
+            mock.patch.object(aedar_controller, "run_logged", side_effect=fake_run),
+            mock.patch.object(aedar_controller.subprocess, "run", side_effect=fake_subprocess_run),
+        ):
+            result = aedar_controller.execute(self.argv, self.env)
+        self.assertEqual(result["status"], "updated")
+        remote_add = [c for c in commands if "remote" in c and "add" in c]
+        self.assertEqual(len(remote_add), 1)
+        self.assertIn("ssh://git@git.w1t.org:2222/wit/aedar-wit.git", remote_add[0])
+        fetch = [c for c in commands if "fetch" in c]
+        self.assertEqual(len(fetch), 1)
+        self.assertIn(override_ref, fetch[0])
+        self.assertNotIn(self.env["AEDAR_REPOSITORY_REF"], fetch[0])
+
+    def test_partial_repository_override_is_rejected(self) -> None:
+        marker = '    image_repository: "ghcr.io/manfredwisniewski/einring"'
+        url_only = VALID_POLICY.replace(
+            marker,
+            marker + '\n    repository_url: "ssh://git@git.w1t.org:2222/wit/aedar-wit.git"',
+        )
+        ref_only = VALID_POLICY.replace(
+            marker,
+            marker + '\n    repository_ref: "' + "b" * 40 + '"',
+        )
+        bad_ref = VALID_POLICY.replace(
+            marker,
+            marker
+            + '\n    repository_url: "ssh://git@git.w1t.org:2222/wit/aedar-wit.git"'
+            + '\n    repository_ref: "not-a-commit"',
+        )
+        for broken in (url_only, ref_only, bad_ref):
+            with self.subTest(policy=broken[:60]):
+                self.policy.write_text(broken)
+                result = aedar_controller.execute(self.argv, self.env)
+                self.assertEqual(result["status"], "rejected")
+                self.assertEqual(result["reason"], "policy_invalid")
+
+    def test_target_without_override_uses_policy_repository(self) -> None:
+        commands = []
+
+        def fake_run(argv, *, cwd, env, log_path):
+            commands.append(list(argv))
+            if "--list-hosts" in argv:
+                with open(log_path, "ab") as log:
+                    log.write(VALID_LIST_HOSTS.encode())
+            if "--extra-vars" in argv:
+                extra_vars = json.loads(argv[argv.index("--extra-vars") + 1])
+                Path(extra_vars["einring_canary_result_file"]).write_text(
+                    json.dumps({"status": "updated", "stage": "deployment"})
+                )
+            return types.SimpleNamespace(returncode=0)
+
+        with (
+            mock.patch.object(aedar_controller, "run_logged", side_effect=fake_run),
+            self.patch_git_rev_parse(),
+        ):
+            result = aedar_controller.execute(self.argv, self.env)
+        self.assertEqual(result["status"], "updated")
+        fetch = [c for c in commands if "fetch" in c]
+        self.assertEqual(len(fetch), 1)
+        self.assertIn(self.env["AEDAR_REPOSITORY_REF"], fetch[0])
+
 
 if __name__ == "__main__":
     unittest.main()
