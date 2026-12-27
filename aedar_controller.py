@@ -343,13 +343,19 @@ def clone_repository(
     # (git.w1t.org policy repo, github.com role submodules) — one key per
     # host, the repo key as the default for anything else
     ssh_config = workdir / "ssh_config"
+    # application-level keepalives: a NAT/firewall-dropped flow stays
+    # ESTABLISHED with no unacked data and would otherwise hang until
+    # tcp_keepalive_time (7200s); missed replies kill it in ~90s so the
+    # submodule retry can proceed
     ssh_config.write_text(
         "Host github.com\n"
         f"  IdentityFile {config.github_key}\n"
         "  IdentitiesOnly yes\n"
         "Host *\n"
         f"  IdentityFile {config.repo_key}\n"
-        "  IdentitiesOnly yes\n",
+        "  IdentitiesOnly yes\n"
+        "  ServerAliveInterval 30\n"
+        "  ServerAliveCountMax 6\n",
         encoding="utf-8",
     )
     os.chmod(ssh_config, 0o600)
