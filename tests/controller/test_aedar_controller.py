@@ -491,6 +491,45 @@ class ControllerEntrypointTest(unittest.TestCase):
         self.assertEqual(len(fetch), 1)
         self.assertIn(self.env["AEDAR_REPOSITORY_REF"], fetch[0])
 
+    def test_warm_cache_skips_clone_and_materialises_submodules(self) -> None:
+        clone_url = "git@github.com:Wisniewski-IT/aedar.git"
+        clone_ref = self.env["AEDAR_REPOSITORY_REF"]
+        cache_dir = (
+            self.state / "repo-cache"
+            / aedar_controller.repository_cache_key(clone_url, clone_ref)
+        )
+        repo_dir = cache_dir / "repo"
+        (repo_dir / ".git").mkdir(parents=True)
+        commands = []
+
+        def fake_run(argv, *, cwd, env, log_path):
+            commands.append(list(argv))
+            if "--list-hosts" in argv:
+                with open(log_path, "ab") as log:
+                    log.write(VALID_LIST_HOSTS.encode())
+            if "--extra-vars" in argv:
+                extra_vars = json.loads(argv[argv.index("--extra-vars") + 1])
+                Path(extra_vars["einring_canary_result_file"]).write_text(
+                    json.dumps({"status": "updated", "stage": "deployment"})
+                )
+            return types.SimpleNamespace(returncode=0)
+
+        with (
+            mock.patch.object(aedar_controller, "run_logged", side_effect=fake_run),
+            self.patch_git_rev_parse(),
+        ):
+            result = aedar_controller.execute(self.argv, self.env)
+
+        self.assertEqual(result["status"], "updated")
+        self.assertFalse(any(c[:2] == ["git", "init"] for c in commands))
+        self.assertFalse(any("remote" in c and "add" in c for c in commands))
+        self.assertEqual(len([c for c in commands if "fetch" in c]), 1)
+        self.assertEqual(len([c for c in commands if "reset" in c]), 1)
+        self.assertEqual(len([c for c in commands if "clean" in c]), 1)
+        submodule_calls = [c for c in commands if "submodule" in c]
+        self.assertEqual(len(submodule_calls), 1)
+        self.assertIn("--recursive", submodule_calls[0])
+
 
 if __name__ == "__main__":
     unittest.main()

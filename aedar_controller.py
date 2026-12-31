@@ -16,6 +16,7 @@ with shlex. It is never executed through a shell by this program.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -329,6 +330,44 @@ def require_inputs(config: Config) -> None:
         raise UsageError("host_key_pins_missing")
 
 
+def repository_cache_key(clone_url: str, clone_ref: str) -> str:
+    return hashlib.sha256(f"{clone_url}\n{clone_ref}".encode("utf-8")).hexdigest()
+
+
+def populate_repository(
+    repo_dir: Path,
+    clone_url: str,
+    clone_ref: str,
+    git_env: Mapping[str, str],
+    log_path: Path,
+) -> None:
+    commands = [
+        ["git", "init", "--quiet", str(repo_dir)],
+        ["git", "-C", str(repo_dir), "remote", "add", "origin", clone_url],
+        ["git", "-C", str(repo_dir), "fetch", "--quiet", "--depth", "1", "origin", clone_ref],
+        ["git", "-C", str(repo_dir), "checkout", "--quiet", "--detach", "FETCH_HEAD"],
+    ]
+    for command in commands:
+        if run_logged(command, cwd=None, env=git_env, log_path=log_path).returncode != 0:
+            raise UsageError("repository_load_failed")
+
+
+def refresh_repository(
+    repo_dir: Path,
+    clone_ref: str,
+    git_env: Mapping[str, str],
+    log_path: Path,
+) -> None:
+    commands = [
+        ["git", "-C", str(repo_dir), "fetch", "--quiet", "--depth", "1", "origin", clone_ref],
+        ["git", "-C", str(repo_dir), "reset", "--quiet", "--hard", "FETCH_HEAD"],
+        ["git", "-C", str(repo_dir), "clean", "-fdq"],
+    ]
+    for command in commands:
+        if run_logged(command, cwd=None, env=git_env, log_path=log_path).returncode != 0:
+            raise UsageError("repository_load_failed")
+
+
 def clone_repository(
     config: Config,
     policy: Policy,
@@ -337,8 +376,8 @@ def clone_repository(
     env: Mapping[str, str],
     log_path: Path,
 ) -> Path:
-    repo_dir = workdir / "repo"
-    repo_dir.mkdir()
+    clone_url = target.repository_url or policy.repository_url
+    clone_ref = target.repository_ref or config.repository_ref
     # per-host key selection: submodule remotes span several hosts
     # (git.w1t.org policy repo, github.com role submodules) — one key per
     # host, the repo key as the default for anything else
@@ -366,48 +405,69 @@ def clone_repository(
         f" -o UserKnownHostsFile={shlex.quote(str(config.known_hosts))}"
         " -o StrictHostKeyChecking=yes"
     )
-    clone_url = target.repository_url or policy.repository_url
-    clone_ref = target.repository_ref or config.repository_ref
-    commands = [
-        ["git", "init", "--quiet", str(repo_dir)],
-        ["git", "-C", str(repo_dir), "remote", "add", "origin", clone_url],
-        ["git", "-C", str(repo_dir), "fetch", "--quiet", "--depth", "1", "origin", clone_ref],
-        ["git", "-C", str(repo_dir), "checkout", "--quiet", "--detach", "FETCH_HEAD"],
-    ]
-    for command in commands:
-        if run_logged(command, cwd=None, env=git_env, log_path=log_path).returncode != 0:
-            raise UsageError("repository_load_failed")
-    verify_command = ["git", "-C", str(repo_dir), "rev-parse", "HEAD"]
+    # the clone is cached per (repository_url, repository_ref): every run used
+    # to re-clone the repo plus all submodules, and concurrent invocations
+    # turned that into a remote-side clone storm that could outlast the
+    # caller's transport timeout. the cache lives under the persistent state
+    # dir; a flock serialises populate/refresh so concurrent runs never see a
+    # half-updated tree, and the pinned ref keeps the content immutable
+    cache_dir = (
+        config.state_dir / "repo-cache" / repository_cache_key(clone_url, clone_ref)
+    )
+    cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = cache_dir / "lock"
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        verified = subprocess.run(
-            verify_command,
-            env=dict(git_env),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-    except OSError as exc:
-        raise UsageError("repository_load_failed") from exc
-    with log_path.open("ab") as log:
-        log.write(("+ " + " ".join(shlex.quote(part) for part in verify_command) + "\n").encode())
-        log.write(verified.stdout)
-        log.write(verified.stderr)
-        log.write(f"[exit {verified.returncode}]\n".encode())
-    if (
-        verified.returncode != 0
-        or verified.stdout.decode("ascii", errors="replace").strip() != clone_ref
-    ):
-        raise UsageError("repository_load_failed")
-    # shared-rules mandatory: materialise submodules recursively — an empty
-    # submodule is an uninitialised gitlink, never empty content
-    submodule_command = [
-        "git", "-C", str(repo_dir),
-        "submodule", "update", "--init", "--recursive",
-    ]
-    if run_logged(submodule_command, cwd=None, env=git_env, log_path=log_path).returncode != 0:
-        raise UsageError("repository_load_failed")
-    return repo_dir
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        repo_dir = cache_dir / "repo"
+        if (repo_dir / ".git").exists():
+            refresh_repository(repo_dir, clone_ref, git_env, log_path)
+        else:
+            if repo_dir.is_dir():
+                shutil.rmtree(repo_dir)
+            elif repo_dir.exists():
+                repo_dir.unlink()
+            staging = Path(tempfile.mkdtemp(prefix="repo-", dir=str(cache_dir)))
+            try:
+                populate_repository(staging, clone_url, clone_ref, git_env, log_path)
+                os.rename(staging, repo_dir)
+            except BaseException:
+                shutil.rmtree(staging, ignore_errors=True)
+                raise
+            repo_dir = cache_dir / "repo"
+        verify_command = ["git", "-C", str(repo_dir), "rev-parse", "HEAD"]
+        try:
+            verified = subprocess.run(
+                verify_command,
+                env=dict(git_env),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        except OSError as exc:
+            raise UsageError("repository_load_failed") from exc
+        with log_path.open("ab") as log:
+            log.write(("+ " + " ".join(shlex.quote(part) for part in verify_command) + "\n").encode())
+            log.write(verified.stdout)
+            log.write(verified.stderr)
+            log.write(f"[exit {verified.returncode}]\n".encode())
+        if (
+            verified.returncode != 0
+            or verified.stdout.decode("ascii", errors="replace").strip() != clone_ref
+        ):
+            raise UsageError("repository_load_failed")
+        # shared-rules mandatory: materialise submodules recursively — an empty
+        # submodule is an uninitialised gitlink, never empty content
+        submodule_command = [
+            "git", "-C", str(repo_dir),
+            "submodule", "update", "--init", "--recursive",
+        ]
+        if run_logged(submodule_command, cwd=None, env=git_env, log_path=log_path).returncode != 0:
+            raise UsageError("repository_load_failed")
+        return repo_dir
+    finally:
+        os.close(lock_fd)
 
 
 def parse_host_selection(output: str, target: str) -> bool:

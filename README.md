@@ -136,11 +136,15 @@ Required operator environment:
 AEDAR_REPOSITORY_REF=<40-hex lowercase commit id of the approved aedar revision>
 ```
 
-The entry point clones that exact commit shallowly for every run. Branch names
-and mutable refs are rejected. The container entrypoint validates the revision
-and runs the controller's configuration check before starting sshd; it exits
-if anything is missing or malformed. `/var/lib/aedar` holds locks plus
-redacted invocation logs; mount a dedicated writable volume there if they must
+The entry point materialises that exact commit for every run from a
+persistent per-`(repository_url, repository_ref)` cache under the state dir:
+the first run clones shallowly, later runs fetch/reset the same pinned commit
+and refresh submodules, so concurrent invocations cannot turn into a
+remote-side clone storm. Branch names and mutable refs are rejected. The
+container entrypoint validates the revision and runs the controller's
+configuration check before starting sshd; it exits if anything is missing or
+malformed. `/var/lib/aedar` holds locks, the repository cache and redacted
+invocation logs; mount a dedicated writable volume there if they must
 survive container replacement. The image pins the unprivileged `aedar` user to
 uid/gid `999`; the container entrypoint keeps the top-level state directories
 owned by that identity and at mode `0700`.
