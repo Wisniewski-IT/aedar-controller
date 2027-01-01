@@ -292,7 +292,7 @@ class ControllerEntrypointTest(unittest.TestCase):
         self.assertEqual(result["status"], "rejected")
         self.assertEqual(result["reason"], "lock_contended")
 
-    def run_stubbed(self, result_status: str, result_stage: str, ansible_rc: int):
+    def run_stubbed(self, result_status: str, result_stage: str, ansible_rc: int, result_reason: str | None = None):
         captured = {}
 
         def fake_run(argv, *, cwd, env, log_path):
@@ -303,9 +303,10 @@ class ControllerEntrypointTest(unittest.TestCase):
             if "--extra-vars" in argv:
                 extra_vars = json.loads(argv[argv.index("--extra-vars") + 1])
                 captured["extra_vars"] = extra_vars
-                Path(extra_vars["einring_canary_result_file"]).write_text(
-                    json.dumps({"status": result_status, "stage": result_stage})
-                )
+                payload = {"status": result_status, "stage": result_stage}
+                if result_reason is not None:
+                    payload["reason"] = result_reason
+                Path(extra_vars["einring_canary_result_file"]).write_text(json.dumps(payload))
                 return types.SimpleNamespace(returncode=ansible_rc)
             return types.SimpleNamespace(returncode=0)
 
@@ -350,6 +351,24 @@ class ControllerEntrypointTest(unittest.TestCase):
             result,
             {"status": "updated", "target": "dev.einring.de", "stage": "deployment"},
         )
+
+    def test_result_reason_is_propagated(self) -> None:
+        result, _ = self.run_stubbed(
+            "rejected", "preflight", 2, "Require a running container"
+        )
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["stage"], "preflight")
+        self.assertEqual(result["reason"], "Require a running container")
+
+    def test_result_reason_is_normalized_and_capped(self) -> None:
+        result, _ = self.run_stubbed(
+            "rejected", "preflight", 2, "  failed\n\ttask " + "x" * 500 + "  "
+        )
+        self.assertEqual(result["reason"], "failed task " + "x" * 188)
+
+    def test_empty_result_reason_is_omitted(self) -> None:
+        result, _ = self.run_stubbed("rejected", "preflight", 2, "   ")
+        self.assertNotIn("reason", result)
 
     def test_interrupted_run_is_reported_as_inconclusive_failure(self) -> None:
         def fake_run(argv, *, cwd, env, log_path):

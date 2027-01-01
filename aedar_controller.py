@@ -537,6 +537,13 @@ def read_result_file(path: Path) -> dict[str, str] | None:
     result = {"status": str(data["status"])}
     if isinstance(data.get("stage"), str):
         result["stage"] = data["stage"]
+    reason = data.get("reason")
+    if isinstance(reason, str):
+        # playbook-reported reason is a short task name; collapse whitespace
+        # and cap the length so the caller contract stays one clean line
+        reason = " ".join(reason.split())[:200]
+        if reason:
+            result["reason"] = reason
     return result
 
 
@@ -701,6 +708,7 @@ def execute(argv: Sequence[str], env: Mapping[str, str]) -> dict[str, str]:
             return response(
                 result["status"],
                 target=target_name,
+                reason=result.get("reason"),
                 stage=result.get("stage", "deployment"),
             )
     except UsageError as exc:

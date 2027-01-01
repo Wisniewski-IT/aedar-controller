@@ -110,7 +110,10 @@ Schema rules:
 
 The contract between controller and playbook: the playbook run for a target
 must write a small JSON object `{"status": ..., "stage": ...}` to the path in
-the result-file variable, with a status from the status list above.
+the result-file variable, with a status from the status list above. An
+optional `reason` string (a short machine-oriented cause such as the failed
+task name — never raw Ansible output) is forwarded to the caller when
+present; the controller normalizes whitespace and caps it at 200 characters.
 
 ## Runtime inputs
 
