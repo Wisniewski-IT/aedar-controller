@@ -45,6 +45,9 @@ SIMPLE_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 IMAGE_REPOSITORY_RE = re.compile(r"^[a-z0-9]+([._/-][a-z0-9]+)+$")
 VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 REPOSITORY_URL_RE = re.compile(r"^[A-Za-z0-9@./:_-]+$")
+PROXY_JUMP_RE = re.compile(
+    r"^([A-Za-z0-9._-]+)@([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?$"
+)
 TAG_PATTERN = r"([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})"
 DIGEST_PATTERN = r"sha256:([0-9a-f]{64})"
 DEFAULT_IMAGE_VARS = {
@@ -63,6 +66,7 @@ TARGET_KEYS = {
     "extra_vars",
     "repository_url",
     "repository_ref",
+    "ssh_proxy_jump",
 }
 
 
@@ -83,6 +87,7 @@ class TargetPolicy:
     extra_vars: Mapping[str, object]
     repository_url: str | None
     repository_ref: str | None
+    ssh_proxy_jump: str | None
 
 
 @dataclass(frozen=True)
@@ -173,6 +178,14 @@ def parse_target_policy(name: str, data: object) -> TargetPolicy:
         repository_ref = require_pattern(repository_ref, COMMIT_RE, "repository_ref")
     if (repository_url is None) != (repository_ref is None):
         raise UsageError("policy_invalid")
+    ssh_proxy_jump = data.get("ssh_proxy_jump")
+    if ssh_proxy_jump is not None:
+        ssh_proxy_jump = require_pattern(
+            ssh_proxy_jump, PROXY_JUMP_RE, "ssh_proxy_jump"
+        )
+        port = PROXY_JUMP_RE.fullmatch(ssh_proxy_jump).group(3)
+        if port is not None and not 1 <= int(port) <= 65535:
+            raise UsageError("policy_invalid")
     return TargetPolicy(
         name=name,
         playbook=playbook,
@@ -183,6 +196,7 @@ def parse_target_policy(name: str, data: object) -> TargetPolicy:
         extra_vars=dict(extra_vars),
         repository_url=repository_url,
         repository_ref=repository_ref,
+        ssh_proxy_jump=ssh_proxy_jump,
     )
 
 
@@ -526,6 +540,35 @@ def read_result_file(path: Path) -> dict[str, str] | None:
     return result
 
 
+def proxy_jump_option(jump: str, key_path: Path, known_hosts: Path) -> str:
+    """Return a quoted ``-o ProxyCommand=...`` fragment for ssh_common_args.
+
+    ssh propagates command-line ``-o`` options to the *target* leg only; the
+    nested ssh that ProxyCommand spawns for the jump leg reads its own
+    options, so the jump leg re-declares the pinned host-key check and
+    reuses the same restricted target key (authorized on the jump host).
+    """
+    user, _, host_port = jump.partition("@")
+    host, sep, port = host_port.rpartition(":")
+    if not sep:
+        host, port = host_port, ""
+    inner = [
+        "ssh",
+        "-i", str(key_path),
+        "-o", "IdentitiesOnly=yes",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=6",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", f"UserKnownHostsFile={known_hosts}",
+    ]
+    if port:
+        inner += ["-p", port]
+    inner += ["-W", "%h:%p", f"{user}@{host}"]
+    return ' -o "ProxyCommand=' + " ".join(inner) + '"'
+
+
 def build_extra_vars(invocation: Invocation, result_path: Path) -> dict[str, object]:
     target = invocation.target
     extra_vars: dict[str, object] = dict(target.extra_vars)
@@ -608,6 +651,15 @@ def execute(argv: Sequence[str], env: Mapping[str, str]) -> dict[str, str]:
 
             result_path = temp_dir / "result.json"
             extra_vars = build_extra_vars(invocation, result_path)
+            ssh_common_args = (
+                "-o UserKnownHostsFile=" + str(config.known_hosts)
+                + " -o StrictHostKeyChecking=yes"
+                + " -o IdentitiesOnly=yes"
+            )
+            if invocation.target.ssh_proxy_jump:
+                ssh_common_args += proxy_jump_option(
+                    invocation.target.ssh_proxy_jump, target_key, config.known_hosts
+                )
             command = [
                 "ansible-playbook",
                 "-i",
@@ -620,11 +672,7 @@ def execute(argv: Sequence[str], env: Mapping[str, str]) -> dict[str, str]:
                 "--vault-password-file",
                 str(config.vault_pass),
                 "--ssh-common-args",
-                (
-                    "-o UserKnownHostsFile=" + str(config.known_hosts)
-                    + " -o StrictHostKeyChecking=yes"
-                    + " -o IdentitiesOnly=yes"
-                ),
+                ssh_common_args,
                 "--extra-vars",
                 json.dumps(extra_vars, separators=(",", ":")),
             ]

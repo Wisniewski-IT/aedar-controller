@@ -530,6 +530,69 @@ class ControllerEntrypointTest(unittest.TestCase):
         self.assertEqual(len(submodule_calls), 1)
         self.assertIn("--recursive", submodule_calls[0])
 
+    def test_ssh_proxy_jump_is_accepted_and_rendered(self) -> None:
+        marker = '    image_repository: "ghcr.io/manfredwisniewski/einring"'
+        self.policy.write_text(VALID_POLICY.replace(
+            marker, marker + '\n    ssh_proxy_jump: "root@192.0.2.10:2222"',
+        ))
+        commands = []
+
+        def fake_run(argv, *, cwd, env, log_path):
+            commands.append(list(argv))
+            if "--list-hosts" in argv:
+                with open(log_path, "ab") as log:
+                    log.write(VALID_LIST_HOSTS.encode())
+            if "--extra-vars" in argv:
+                extra_vars = json.loads(argv[argv.index("--extra-vars") + 1])
+                Path(extra_vars["einring_canary_result_file"]).write_text(
+                    json.dumps({"status": "updated", "stage": "deployment"})
+                )
+            return types.SimpleNamespace(returncode=0)
+
+        with (
+            mock.patch.object(aedar_controller, "run_logged", side_effect=fake_run),
+            self.patch_git_rev_parse(),
+        ):
+            result = aedar_controller.execute(self.argv, self.env)
+
+        self.assertEqual(result["status"], "updated")
+        playbook_call = [
+            c for c in commands
+            if "--extra-vars" in c and "--list-hosts" not in c
+        ][0]
+        ssh_args = playbook_call[playbook_call.index("--ssh-common-args") + 1]
+        self.assertIn("ProxyCommand=ssh", ssh_args)
+        self.assertIn("-p 2222", ssh_args)
+        self.assertIn("-W %h:%p root@192.0.2.10", ssh_args)
+        self.assertIn("StrictHostKeyChecking=yes", ssh_args)
+        self.assertIn("UserKnownHostsFile=", ssh_args)
+
+    def test_ssh_proxy_jump_defaults_to_port_22(self) -> None:
+        option = aedar_controller.proxy_jump_option(
+            "deploy@192.0.2.10", Path("/k"), Path("/kh"),
+        )
+        self.assertIn("-W %h:%p deploy@192.0.2.10", option)
+        self.assertNotIn(" -p ", option)
+
+    def test_invalid_ssh_proxy_jump_is_rejected(self) -> None:
+        marker = '    image_repository: "ghcr.io/manfredwisniewski/einring"'
+        for broken_jump in (
+            "root@192.0.2.10;rm -rf /",
+            "root@192.0.2.10 extra",
+            "192.0.2.10",
+            "root@192.0.2.10:99999",
+            "root@192.0.2.10:0",
+            "-oProxyCommand=evil",
+        ):
+            with self.subTest(jump=broken_jump):
+                self.policy.write_text(VALID_POLICY.replace(
+                    marker,
+                    marker + f'\n    ssh_proxy_jump: "{broken_jump}"',
+                ))
+                result = aedar_controller.execute(self.argv, self.env)
+                self.assertEqual(result["status"], "rejected")
+                self.assertEqual(result["reason"], "policy_invalid")
+
 
 if __name__ == "__main__":
     unittest.main()

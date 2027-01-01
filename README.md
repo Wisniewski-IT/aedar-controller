@@ -98,6 +98,12 @@ Schema rules:
     playbook must write. Defaults to `aedar_result_file`.
   - `extra_vars` (optional): static extra vars merged into every run. They
     must not reuse the dynamic image/result variable names.
+  - `ssh_proxy_jump` (optional): `user@host[:port]` of an SSH jump host the
+    target connection is routed through via `ProxyCommand`. The jump leg
+    reuses the same managed-host key and pinned `known_hosts`; the jump host
+    must authorize that key for forwarding to the target. Use for targets
+    whose source IP must appear as a fixed, pre-approved address (e.g. a
+    CrowdSec-whitelisted bastion) instead of the controller's own egress.
 - Unknown keys, wrong types, path traversal, uppercase/malformed values or a
   missing/unreadable file make the controller fail closed: sshd refuses to
   start, and invocations are rejected with `policy_missing`/`policy_invalid`.
