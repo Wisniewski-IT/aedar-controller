@@ -499,6 +499,20 @@ def parse_host_selection(output: str, target: str) -> bool:
     return hosts == [target]
 
 
+def verify_target_files(repo_dir: Path, target: TargetPolicy) -> None:
+    """Reject when the pinned revision lacks the target's entry files.
+
+    A ``repository_ref`` that predates the playbook or inventory makes the
+    ``--list-hosts`` preflight exit non-zero and surfaces only as
+    ``host_selection_failed``; checking the files directly names the cause.
+    Both names are ``SIMPLE_FILE_RE`` basenames, so they can only address
+    the repository root.
+    """
+    for name in (target.playbook, target.inventory):
+        if not (repo_dir / name).is_file():
+            raise UsageError("target_files_missing")
+
+
 def verify_host_selection(
     repo_dir: Path,
     invocation: Invocation,
@@ -653,6 +667,7 @@ def execute(argv: Sequence[str], env: Mapping[str, str]) -> dict[str, str]:
                 run_env,
                 log_path,
             )
+            verify_target_files(repo_dir, invocation.target)
             host_log_path = log_dir / f"{int(time.time())}-{os.getpid()}-list-hosts.log"
             verify_host_selection(repo_dir, invocation, run_env, host_log_path)
 

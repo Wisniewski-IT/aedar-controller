@@ -150,6 +150,12 @@ persistent per-`(repository_url, repository_ref)` cache under the state dir:
 the first run clones shallowly, later runs fetch/reset the same pinned commit
 and refresh submodules, so concurrent invocations cannot turn into a
 remote-side clone storm. Branch names and mutable refs are rejected. The
+pinned revision must also contain the target's `playbook` and `inventory`
+files at the repository root — the same files the `--list-hosts`
+host-selection preflight needs. When either is missing (e.g. a
+`repository_ref` that predates them), the invocation is rejected with
+`target_files_missing` before host selection runs, instead of the
+unexplained `host_selection_failed`. The
 container entrypoint validates the revision and runs the controller's
 configuration check before starting sshd; it exits if anything is missing or
 malformed. `/var/lib/aedar` holds locks, the repository cache and redacted

@@ -72,9 +72,27 @@ class ControllerEntrypointTest(unittest.TestCase):
             "AEDAR_POLICY": str(self.policy),
         }
         self.argv = ["--target", "dev.einring.de", "--image", VALID_IMAGE]
+        # the pinned-clone file check needs a materialised repo_dir that the
+        # stubbed run_logged never produces; dedicated tests exercise it for real
+        self.target_files_patcher = mock.patch.object(
+            aedar_controller, "verify_target_files"
+        )
+        self.target_files_patcher.start()
 
     def tearDown(self) -> None:
+        self.target_files_patcher.stop()
         self.tempdir.cleanup()
+
+    def materialise_repo(self, clone_url: str, clone_ref: str) -> None:
+        """Pre-seed the warm controller clone cache with the target entry files."""
+        repo_dir = (
+            self.state / "repo-cache"
+            / aedar_controller.repository_cache_key(clone_url, clone_ref)
+            / "repo"
+        )
+        (repo_dir / ".git").mkdir(parents=True, exist_ok=True)
+        (repo_dir / "einring.yml").write_text("---\n")
+        (repo_dir / "inventory.yml").write_text("---\n")
 
     def patch_git_rev_parse(self):
         def fake_subprocess_run(argv, **kwargs):
@@ -175,6 +193,67 @@ class ControllerEntrypointTest(unittest.TestCase):
             result = aedar_controller.execute(self.argv, self.env)
         self.assertEqual(result["status"], "rejected")
         self.assertEqual(result["reason"], "unexpected_host_selection")
+
+    def test_missing_target_files_are_rejected(self) -> None:
+        clone_url = "git@github.com:Wisniewski-IT/aedar.git"
+        clone_ref = self.env["AEDAR_REPOSITORY_REF"]
+        repo_dir = (
+            self.state / "repo-cache"
+            / aedar_controller.repository_cache_key(clone_url, clone_ref)
+            / "repo"
+        )
+        self.materialise_repo(clone_url, clone_ref)
+
+        def fake_run(argv, *, cwd, env, log_path):
+            return types.SimpleNamespace(returncode=0)
+
+        self.target_files_patcher.stop()
+        try:
+            for missing in ("einring.yml", "inventory.yml"):
+                with self.subTest(missing=missing):
+                    (repo_dir / missing).unlink()
+                    with (
+                        mock.patch.object(
+                            aedar_controller, "run_logged", side_effect=fake_run
+                        ),
+                        self.patch_git_rev_parse(),
+                    ):
+                        result = aedar_controller.execute(self.argv, self.env)
+                    self.assertEqual(result["status"], "rejected")
+                    self.assertEqual(result["reason"], "target_files_missing")
+                    self.materialise_repo(clone_url, clone_ref)
+        finally:
+            self.target_files_patcher.start()
+
+    def test_present_target_files_pass_the_preflight(self) -> None:
+        clone_url = "git@github.com:Wisniewski-IT/aedar.git"
+        clone_ref = self.env["AEDAR_REPOSITORY_REF"]
+        self.materialise_repo(clone_url, clone_ref)
+
+        def fake_run(argv, *, cwd, env, log_path):
+            if "--list-hosts" in argv:
+                with open(log_path, "ab") as log:
+                    log.write(VALID_LIST_HOSTS.encode())
+                return types.SimpleNamespace(returncode=0)
+            if "--extra-vars" in argv:
+                extra_vars = json.loads(argv[argv.index("--extra-vars") + 1])
+                Path(extra_vars["einring_canary_result_file"]).write_text(
+                    json.dumps({"status": "updated", "stage": "deployment"})
+                )
+            return types.SimpleNamespace(returncode=0)
+
+        self.target_files_patcher.stop()
+        try:
+            with (
+                mock.patch.object(
+                    aedar_controller, "run_logged", side_effect=fake_run
+                ),
+                self.patch_git_rev_parse(),
+            ):
+                result = aedar_controller.execute(self.argv, self.env)
+        finally:
+            self.target_files_patcher.start()
+        self.assertEqual(result["status"], "updated")
 
     def test_missing_github_key_is_rejected(self) -> None:
         self.github_key.unlink()
@@ -513,12 +592,7 @@ class ControllerEntrypointTest(unittest.TestCase):
     def test_warm_cache_skips_clone_and_materialises_submodules(self) -> None:
         clone_url = "git@github.com:Wisniewski-IT/aedar.git"
         clone_ref = self.env["AEDAR_REPOSITORY_REF"]
-        cache_dir = (
-            self.state / "repo-cache"
-            / aedar_controller.repository_cache_key(clone_url, clone_ref)
-        )
-        repo_dir = cache_dir / "repo"
-        (repo_dir / ".git").mkdir(parents=True)
+        self.materialise_repo(clone_url, clone_ref)
         commands = []
 
         def fake_run(argv, *, cwd, env, log_path):
