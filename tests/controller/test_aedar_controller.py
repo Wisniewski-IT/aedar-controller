@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -288,6 +289,7 @@ class ControllerEntrypointTest(unittest.TestCase):
         self.assertEqual(len(submodule_calls), 1)
         self.assertIn("--recursive", submodule_calls[0])
         self.assertIn("--init", submodule_calls[0])
+        self.assertIn("--depth", submodule_calls[0])
         ssh_command = git_envs[0]["GIT_SSH_COMMAND"]
         self.assertIn("UserKnownHostsFile=", ssh_command)
         self.assertIn("StrictHostKeyChecking=yes", ssh_command)
@@ -622,6 +624,36 @@ class ControllerEntrypointTest(unittest.TestCase):
         submodule_calls = [c for c in commands if "submodule" in c]
         self.assertEqual(len(submodule_calls), 1)
         self.assertIn("--recursive", submodule_calls[0])
+
+    def test_prune_repository_cache_drops_only_stale_policy_keys(self) -> None:
+        policy = aedar_controller.load_policy(self.policy)
+        valid = aedar_controller.policy_cache_keys(
+            policy, self.env["AEDAR_REPOSITORY_REF"]
+        )
+        self.assertEqual(len(valid), 1)
+        cache_root = self.state / "repo-cache"
+        old = time.time() - 3600
+
+        def make_entry(name: str, age: float) -> Path:
+            entry = cache_root / name
+            (entry / "repo").mkdir(parents=True)
+            (entry / "repo" / "blob").write_text("x")
+            (entry / "lock").write_text("")
+            stamp = time.time() - age
+            os.utime(entry, (stamp, stamp))
+            return entry
+
+        stale = make_entry("0" * 64, 3600)
+        young = make_entry("1" * 64, 60)
+        live = make_entry(next(iter(valid)), 3600)
+        log = self.state / "prune.log"
+
+        aedar_controller.prune_repository_cache(self.state, valid, log)
+
+        self.assertFalse(stale.exists())
+        self.assertTrue(young.exists())
+        self.assertTrue(live.exists())
+        self.assertIn("pruned stale repo-cache", log.read_text())
 
     def test_ssh_proxy_jump_is_accepted_and_rendered(self) -> None:
         marker = '    image_repository: "ghcr.io/manfredwisniewski/einring"'

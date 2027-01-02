@@ -348,6 +348,63 @@ def repository_cache_key(clone_url: str, clone_ref: str) -> str:
     return hashlib.sha256(f"{clone_url}\n{clone_ref}".encode("utf-8")).hexdigest()
 
 
+def policy_cache_keys(policy: Policy, default_ref: str) -> set[str]:
+    """Cache keys of every (repository_url, repository_ref) pair in the policy."""
+    keys = set()
+    for target in policy.targets.values():
+        clone_url = target.repository_url or policy.repository_url
+        clone_ref = target.repository_ref or default_ref
+        keys.add(repository_cache_key(clone_url, clone_ref))
+    return keys
+
+
+def prune_repository_cache(
+    state_dir: Path,
+    valid_keys: set[str],
+    log_path: Path,
+) -> None:
+    """Remove cached clones whose pin is no longer in the policy.
+
+    Each (url, ref) pair owns a full clone+submodule tree (~200 MB); a pin
+    bump orphans the old tree forever, so the cache grows without bound on
+    the controller's small disk. A directory is removed only when its name
+    is a cache key absent from the policy, it is older than ten minutes, and
+    its per-directory flock can be taken — a concurrent populate or refresh
+    of a live pin keeps its tree.
+    """
+    cache_root = state_dir / "repo-cache"
+    try:
+        entries = list(cache_root.iterdir())
+    except OSError:
+        return
+    cutoff = time.time() - 600
+    for entry in entries:
+        if (
+            not entry.is_dir()
+            or not re.fullmatch(r"[0-9a-f]{64}", entry.name)
+            or entry.name in valid_keys
+        ):
+            continue
+        try:
+            if entry.stat().st_mtime > cutoff:
+                continue
+            lock_path = entry / "lock"
+            lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(lock_fd)
+                continue
+            try:
+                shutil.rmtree(entry)
+            finally:
+                os.close(lock_fd)
+            with log_path.open("ab") as log:
+                log.write(f"pruned stale repo-cache {entry.name}\n".encode())
+        except OSError:
+            continue
+
+
 def populate_repository(
     repo_dir: Path,
     clone_url: str,
@@ -472,10 +529,12 @@ def clone_repository(
         ):
             raise UsageError("repository_load_failed")
         # shared-rules mandatory: materialise submodules recursively — an empty
-        # submodule is an uninitialised gitlink, never empty content
+        # submodule is an uninitialised gitlink, never empty content. --depth 1
+        # keeps every submodule shallow: full histories multiplied the cache
+        # footprint until the controller disk filled (2027-01-02 ENOSPC).
         submodule_command = [
             "git", "-C", str(repo_dir),
-            "submodule", "update", "--init", "--recursive",
+            "submodule", "update", "--init", "--recursive", "--depth", "1",
         ]
         if run_logged(submodule_command, cwd=None, env=git_env, log_path=log_path).returncode != 0:
             raise UsageError("repository_load_failed")
@@ -650,6 +709,11 @@ def execute(argv: Sequence[str], env: Mapping[str, str]) -> dict[str, str]:
             run_env["ANSIBLE_NOCOLOR"] = "1"
             run_env["ANSIBLE_HOST_KEY_CHECKING"] = "True"
 
+            prune_repository_cache(
+                config.state_dir,
+                policy_cache_keys(policy, config.repository_ref),
+                log_path,
+            )
             repo_dir = clone_repository(
                 Config(
                     repository_ref=config.repository_ref,

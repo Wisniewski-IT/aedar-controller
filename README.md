@@ -150,6 +150,10 @@ persistent per-`(repository_url, repository_ref)` cache under the state dir:
 the first run clones shallowly, later runs fetch/reset the same pinned commit
 and refresh submodules, so concurrent invocations cannot turn into a
 remote-side clone storm. Branch names and mutable refs are rejected. The
+cache holds one tree per `(repository_url, repository_ref)` pair; entries
+whose pin left the policy are pruned on each run and submodules are cloned
+shallow (`--depth 1`) so the working set stays bounded on the controller's
+small disk. The
 pinned revision must also contain the target's `playbook` and `inventory`
 files at the repository root — the same files the `--list-hosts`
 host-selection preflight needs. When either is missing (e.g. a
