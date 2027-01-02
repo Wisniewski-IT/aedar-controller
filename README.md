@@ -151,9 +151,12 @@ the first run clones shallowly, later runs fetch/reset the same pinned commit
 and refresh submodules, so concurrent invocations cannot turn into a
 remote-side clone storm. Branch names and mutable refs are rejected. The
 cache holds one tree per `(repository_url, repository_ref)` pair; entries
-whose pin left the policy are pruned on each run and submodules are cloned
-shallow (`--depth 1`) so the working set stays bounded on the controller's
-small disk. The
+whose pin left the policy are pruned on each run, stale clone staging
+directories are removed under the cache lock, invocation logs older than
+30 days are deleted, and a run is rejected with `disk_space_low` when the
+state filesystem has under 2 GiB free — before any clone starts. Submodules
+are cloned shallow (`--depth 1`) so the working set stays bounded on the
+controller's small disk. The
 pinned revision must also contain the target's `playbook` and `inventory`
 files at the repository root — the same files the `--list-hosts`
 host-selection preflight needs. When either is missing (e.g. a

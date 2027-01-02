@@ -56,6 +56,11 @@ DEFAULT_IMAGE_VARS = {
     "digest": "aedar_image_digest",
 }
 DEFAULT_RESULT_FILE_VAR = "aedar_result_file"
+# one cold clone+submodule populate needs well under 1 GiB; below this much
+# free space the run is rejected up front instead of dying mid-clone with
+# ENOSPC (2027-01-02 piler-wuttke repository_load_failed)
+MIN_FREE_BYTES = 2 * 1024**3
+LOG_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 POLICY_KEYS = {"repository_url", "targets"}
 TARGET_KEYS = {
     "playbook",
@@ -405,6 +410,27 @@ def prune_repository_cache(
             continue
 
 
+def prune_logs(log_dir: Path, current: Path) -> None:
+    """Delete invocation logs older than LOG_MAX_AGE_SECONDS.
+
+    Logs are small but unbounded; the state dir shares the root filesystem
+    with the repository cache, so retention keeps the disk guard meaningful.
+    """
+    cutoff = time.time() - LOG_MAX_AGE_SECONDS
+    try:
+        entries = list(log_dir.glob("*.log"))
+    except OSError:
+        return
+    for entry in entries:
+        if entry == current:
+            continue
+        try:
+            if entry.stat().st_mtime < cutoff:
+                entry.unlink()
+        except OSError:
+            continue
+
+
 def populate_repository(
     repo_dir: Path,
     clone_url: str,
@@ -490,6 +516,11 @@ def clone_repository(
     lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        # drop staging dirs left behind by a populate that died mid-clone
+        # (SIGKILL, ENOSPC); the cache lock guarantees no live populate owns them
+        for stale in cache_dir.glob("repo-*"):
+            if stale.is_dir():
+                shutil.rmtree(stale, ignore_errors=True)
         repo_dir = cache_dir / "repo"
         if (repo_dir / ".git").exists():
             refresh_repository(repo_dir, clone_ref, git_env, log_path)
@@ -714,6 +745,11 @@ def execute(argv: Sequence[str], env: Mapping[str, str]) -> dict[str, str]:
                 policy_cache_keys(policy, config.repository_ref),
                 log_path,
             )
+            prune_logs(log_dir, log_path)
+            if shutil.disk_usage(config.state_dir).free < MIN_FREE_BYTES:
+                return response(
+                    "rejected", target=target_name, reason="disk_space_low"
+                )
             repo_dir = clone_repository(
                 Config(
                     repository_ref=config.repository_ref,

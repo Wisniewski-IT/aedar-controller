@@ -655,6 +655,68 @@ class ControllerEntrypointTest(unittest.TestCase):
         self.assertTrue(live.exists())
         self.assertIn("pruned stale repo-cache", log.read_text())
 
+    def test_low_disk_space_is_rejected_before_clone(self) -> None:
+        def fake_usage(path):
+            return types.SimpleNamespace(free=1, total=10, used=9)
+
+        with mock.patch.object(
+            aedar_controller.shutil, "disk_usage", side_effect=fake_usage
+        ):
+            result = aedar_controller.execute(self.argv, self.env)
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "disk_space_low")
+
+    def test_prune_logs_drops_only_old_entries(self) -> None:
+        log_dir = self.state / "logs"
+        log_dir.mkdir(parents=True)
+        old = log_dir / "old.log"
+        old.write_text("x")
+        stamp = time.time() - aedar_controller.LOG_MAX_AGE_SECONDS - 60
+        os.utime(old, (stamp, stamp))
+        new = log_dir / "new.log"
+        new.write_text("x")
+        current = log_dir / "current.log"
+        current.write_text("x")
+        stamp = time.time() - aedar_controller.LOG_MAX_AGE_SECONDS - 60
+        os.utime(current, (stamp, stamp))
+
+        aedar_controller.prune_logs(log_dir, current)
+
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists())
+        self.assertTrue(current.exists())
+
+    def test_stale_clone_staging_dirs_are_removed(self) -> None:
+        clone_url = "git@github.com:Wisniewski-IT/aedar.git"
+        clone_ref = self.env["AEDAR_REPOSITORY_REF"]
+        cache_dir = (
+            self.state / "repo-cache"
+            / aedar_controller.repository_cache_key(clone_url, clone_ref)
+        )
+        staging = cache_dir / "repo-deadbeef"
+        (staging / "roles").mkdir(parents=True)
+        (staging / "roles" / "blob").write_text("x")
+
+        def fake_run(argv, *, cwd, env, log_path):
+            if "--list-hosts" in argv:
+                with open(log_path, "ab") as log:
+                    log.write(VALID_LIST_HOSTS.encode())
+            if "--extra-vars" in argv:
+                extra_vars = json.loads(argv[argv.index("--extra-vars") + 1])
+                Path(extra_vars["einring_canary_result_file"]).write_text(
+                    json.dumps({"status": "updated", "stage": "deployment"})
+                )
+            return types.SimpleNamespace(returncode=0)
+
+        with (
+            mock.patch.object(aedar_controller, "run_logged", side_effect=fake_run),
+            self.patch_git_rev_parse(),
+        ):
+            result = aedar_controller.execute(self.argv, self.env)
+
+        self.assertEqual(result["status"], "updated")
+        self.assertFalse(staging.exists())
+
     def test_ssh_proxy_jump_is_accepted_and_rendered(self) -> None:
         marker = '    image_repository: "ghcr.io/manfredwisniewski/einring"'
         self.policy.write_text(VALID_POLICY.replace(
